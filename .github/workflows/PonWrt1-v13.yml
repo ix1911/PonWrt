@@ -49,7 +49,7 @@ env:
                                  #   bin     = 僅發佈 .bin / .ubi 格式映像（若機型上游原生僅產出 .itb，將自動告警保留原格式，嚴禁強改 Airoha 光貓分區配方以免刷磚）
                                  #   itb     = 僅發佈 .itb 格式映像
   BUILD_EDITION: 'Std+Pro'       # 韌體規格：Std+Pro（增量雙版本，預設）/ Std（僅標準版）/ Pro（僅專業版）
-  INCLUDE_INITRAMFS: 'Y'         # 是否保留並發佈 initramfs 過渡/救磚映像（Y = 保留，預設；N = 跳過編譯與歸檔，節省空間並精簡發佈頁）
+  INCLUDE_INITRAMFS: 'Y'         # 是否歸檔並發佈 initramfs 過渡/救磚映像（Y = 保留，預設；N = 僅於歸檔與發佈階段過濾，不改動上游 Kconfig 配方以免破壞依賴）
   INCLUDE_METADATA: 'Y'          # 是否於 Release 附帶 *.buildinfo 與 profiles-*.json 元數據（Y = 附帶，預設；N = 僅發佈純淨韌體與 sha256sums.txt）
 
   # ---------------------------------------------------------------------------
@@ -1750,7 +1750,7 @@ jobs:
                   ts: $ts, ts_slug: $ts_slug, img_version: $img_version, upstream_date: $upstream_date,
                   upstream_commit_time: $upstream_commit_time, upstream_commit_hash: $upstream_commit_hash,
                   has_custom_pass: $has_custom_pass,
-                  files: [], built_devices: [], skipped_devices: $skipped_devices,
+                  files: [], actual_exts: [], built_devices: [], skipped_devices: $skipped_devices,
                   built_std_pkgs: [], built_pro_pkgs: [], built_dev_pro_pkgs: {}
                 }' > "$GITHUB_WORKSPACE/collected_firmware/build-meta-${TS_SLUG}.json"
               {
@@ -1786,7 +1786,6 @@ jobs:
             sed -i '/CONFIG_TARGET_ALL_PROFILES/d' .config
             sed -i '/CONFIG_TARGET_MULTI_PROFILE/d' .config
             sed -i '/CONFIG_TARGET_PER_DEVICE_ROOTFS/d' .config
-            [ "${INCLUDE_INITRAMFS_VAL:-Y}" = "N" ] && sed -i '/CONFIG_TARGET_ROOTFS_INITRAMFS/d' .config
             sed -i -E '/^(# )?CONFIG_(SDK|IB|MAKE_TOOLCHAIN|ALL|ALL_KMODS|ALL_NONSHARED|GDB|TOOLCHAINOPTS|DEVEL|CCACHE)(=| is not set)/d' .config
             sed -i '/^CONFIG_TARGET_SUBTARGET=/d' .config
             sed -i '/^CONFIG_TARGET_PROFILE=/d' .config
@@ -1811,9 +1810,6 @@ jobs:
               echo "# CONFIG_SDK is not set"
               echo "# CONFIG_IB is not set"
               echo "# CONFIG_MAKE_TOOLCHAIN is not set"
-              if [ "${INCLUDE_INITRAMFS_VAL:-Y}" = "N" ]; then
-                echo "# CONFIG_TARGET_ROOTFS_INITRAMFS is not set"
-              fi
               if [ "${ENABLE_CCACHE:-Y}" = "Y" ]; then
                 echo "CONFIG_DEVEL=y"
                 echo "CONFIG_CCACHE=y"
@@ -2275,9 +2271,13 @@ jobs:
 
               for fn in filtered:
                   src = os.path.join(target_dir, fn)
-                  m_suf = re.search(rf'(?:^|[-_]){re.escape(d)}[-_.](.+)$', fn, flags=re.I)
-                  orig_suffix = m_suf.group(1) if m_suf else fn
-                  new_name = f"{d}-{img_ver}-{upstream_date}-{edition}-{orig_suffix}"
+                  m_suf = re.search(rf'(?:^|[-_]){re.escape(d)}([-_.])(.+)$', fn, flags=re.I)
+                  if m_suf:
+                      sep_ch, orig_suffix = m_suf.group(1), m_suf.group(2)
+                      joiner = "." if sep_ch == "." else "-"
+                      new_name = f"{d}-{img_ver}-{upstream_date}-{edition}{joiner}{orig_suffix}"
+                  else:
+                      new_name = f"{d}-{img_ver}-{upstream_date}-{edition}-{fn}"
                   if new_name in used_dest:
                       stem, ext = os.path.splitext(new_name)
                       idx = 2
