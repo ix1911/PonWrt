@@ -974,7 +974,7 @@ jobs:
             /usr/local/share/boost /usr/share/swift /usr/local/.ghcup \
             /opt/hostedtoolcache/CodeQL
           sudo docker system prune -af || true
-          sudo swapoff /swapfile || true
+          [ -f /swapfile ] && sudo swapoff /swapfile 2>/dev/null || true
           sudo fallocate -l 4G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=4096
           sudo chmod 600 /swapfile
           sudo mkswap /swapfile
@@ -1182,19 +1182,29 @@ jobs:
             PID_DEVMOD=$!
           fi
 
-          # 安裝 PonWrt 編譯依賴（完整保留 multilib/clang/lld/llvm/scons/ccache/upx-ucl，僅剔除 qemu-utils/subversion/asciidoc/xmlto/uglifyjs 等非必要重包）
+          # 安裝 PonWrt 編譯依賴（完整保留 multilib/clang/lld/llvm/scons/ccache/upx-ucl；移除未使用的 dos2unix；內建 3 輪容錯重試以抗 Ubuntu 鏡像 503 抖動）
           sudo rm -rf /var/lib/man-db/auto-update
-          sudo -E apt-get -qq update
-          sudo -E apt-get -qq -o Dpkg::Use-Pty=0 install -y --no-install-recommends \
-            autoconf automake autopoint binutils bison build-essential \
-            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk \
-            gettext git g++-multilib gcc-multilib gperf help2man intltool \
-            libdw-dev libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
-            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
-            libtool libyaml-dev lld llvm ninja-build p7zip-full patch pkgconf \
-            python3 python3-ply python3-pyelftools python3-setuptools \
-            re2c rsync scons squashfs-tools swig texinfo unzip wget xsltproc \
-            xxd xz-utils zlib1g-dev zstd libzstd-dev jq dos2unix upx-ucl file
+          APT_OPTS=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Dpkg::Use-Pty=0)
+          APT_OK=0
+          for apt_try in 1 2 3; do
+            if sudo -E apt-get -qq "${APT_OPTS[@]}" update && \
+               sudo -E apt-get -qq "${APT_OPTS[@]}" install -y --no-install-recommends --fix-missing \
+                 autoconf automake autopoint binutils bison build-essential \
+                 bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk \
+                 gettext git g++-multilib gcc-multilib gperf help2man intltool \
+                 libdw-dev libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+                 libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+                 libtool libyaml-dev lld llvm ninja-build p7zip-full patch pkgconf \
+                 python3 python3-ply python3-pyelftools python3-setuptools \
+                 re2c rsync scons squashfs-tools swig texinfo unzip wget xsltproc \
+                 xxd xz-utils zlib1g-dev zstd libzstd-dev jq upx-ucl file; then
+              APT_OK=1
+              break
+            fi
+            echo "::warning::APT 安裝遇上游鏡像暫時性異常 (第 ${apt_try}/3 次)，等待 $((apt_try * 8)) 秒後重試..."
+            sleep $((apt_try * 8))
+          done
+          [ "$APT_OK" -eq 1 ] || { echo "::error::APT 依賴安裝連續 3 次失敗，請稍後重試！"; exit 1; }
           sudo -E apt-get -qq clean
           sudo timedatectl set-timezone "$TZ_NAME" 2>/dev/null || true
 
