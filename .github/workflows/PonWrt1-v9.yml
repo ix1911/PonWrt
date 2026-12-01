@@ -20,7 +20,7 @@ env:
   # 二、上游源碼倉庫與分支（保留 PonWrt 底層光貓驅動與核心配置）
   # ---------------------------------------------------------------------------
   PONWRT_REPO: 'https://github.com/pbs05/ponwrt.git'
-  PONWRT_BRANCH: 'main'          # 上游分支名（預設 main，支援切換任意分支或 Tag）
+  PONWRT_BRANCH: 'default'       # 上游分支名（default=自動跟隨上游倉庫預設分支，與原版 git clone 一致；亦可填寫指定分支或 Tag）
 
   # ---------------------------------------------------------------------------
   # 三、編譯機型（可自由增減；取消行首 # 即啟用編譯，加上 # 或刪行即停用）
@@ -242,7 +242,7 @@ jobs:
           fi
 
           REPO_URL="${PONWRT_REPO:-https://github.com/pbs05/ponwrt.git}"
-          BRANCH_NAME="${PONWRT_BRANCH:-main}"
+          BRANCH_NAME="${PONWRT_BRANCH:-default}"
           UPSTREAM_CHK=$(norm_yn "${UPSTREAM_CHECK:-Y}")
           TRACK_PLG=$(norm_yn "${TRACK_PLUGINS:-N}")
           EN_CCACHE=$(norm_yn "${ENABLE_CCACHE:-Y}")
@@ -607,23 +607,31 @@ jobs:
           LOCAL_DAY=$(TZ="$TZ_NAME" date "+%d")
           LOCAL_DOW=$(TZ="$TZ_NAME" date "+%u")
 
-          # 精準查詢指定分支或 Tag 的 Commit SHA（避免與 HEAD 混查導致非預設分支被誤鎖為 HEAD）
+          # 精準查詢指定分支、Tag 或自動解析上游預設分支（git ls-remote --symref HEAD）
           PONWRT_COMMIT=""
-          if [ "$BRANCH_NAME" = "HEAD" ]; then
-            PONWRT_COMMIT=$(retry 3 git ls-remote "$REPO_URL" "HEAD" | awk 'NR==1{print $1}' || true)
-          else
-            PONWRT_COMMIT=$(retry 3 git ls-remote "$REPO_URL" "refs/heads/${BRANCH_NAME}" | awk 'NR==1{print $1}' || true)
-            if [ -z "$PONWRT_COMMIT" ]; then
-              TAG_REFS=$(retry 3 git ls-remote "$REPO_URL" "refs/tags/${BRANCH_NAME}" "refs/tags/${BRANCH_NAME}^{}" || true)
-              PONWRT_COMMIT=$(printf '%s\n' "$TAG_REFS" | awk -v ref="refs/tags/${BRANCH_NAME}" '
-                $2 == ref "^{}" { deref=$1 }
-                $2 == ref       { direct=$1 }
-                END { print (deref != "" ? deref : direct) }
-              ')
-            fi
-          fi
+          case "${BRANCH_NAME,,}" in
+            ""|default|auto|head)
+              SYMREF_OUT=$(retry 3 git ls-remote --symref "$REPO_URL" HEAD || true)
+              RESOLVED_BRANCH=$(printf '%s\n' "$SYMREF_OUT" | awk '$1 == "ref:" && $3 == "HEAD" { sub("^refs/heads/", "", $2); print $2; exit }')
+              PONWRT_COMMIT=$(printf '%s\n' "$SYMREF_OUT" | awk '$2 == "HEAD" && length($1) == 40 && $1 ~ /^[0-9a-fA-F]+$/ { print $1; exit }')
+              BRANCH_NAME="${RESOLVED_BRANCH:-HEAD}"
+              echo "[OK] 自動偵測上游預設分支: ${BRANCH_NAME} @ ${PONWRT_COMMIT:0:12}"
+              ;;
+            *)
+              PONWRT_COMMIT=$(retry 3 git ls-remote "$REPO_URL" "refs/heads/${BRANCH_NAME}" | awk 'NR==1{print $1}' || true)
+              if [ -z "$PONWRT_COMMIT" ]; then
+                TAG_REFS=$(retry 3 git ls-remote "$REPO_URL" "refs/tags/${BRANCH_NAME}" "refs/tags/${BRANCH_NAME}^{}" || true)
+                PONWRT_COMMIT=$(printf '%s\n' "$TAG_REFS" | awk -v ref="refs/tags/${BRANCH_NAME}" '
+                  $2 == ref "^{}" { deref=$1 }
+                  $2 == ref       { direct=$1 }
+                  END { print (deref != "" ? deref : direct) }
+                ')
+              fi
+              ;;
+          esac
           if [[ ! "$PONWRT_COMMIT" =~ ^[0-9a-fA-F]{40}$ ]]; then
-            echo "::error::無法在 ${REPO_URL} 取得合法的 40 位 Commit SHA（分支/標籤：'${BRANCH_NAME}'，實際回傳：'${PONWRT_COMMIT}'）！"
+            AVAIL_BRANCHES=$(git ls-remote --heads "$REPO_URL" 2>/dev/null | awk '{sub("^refs/heads/", "", $2); print $2}' | paste -sd ',' - || true)
+            echo "::error::無法在 ${REPO_URL} 取得合法的 40 位 Commit SHA（指定分支/標籤：'${BRANCH_NAME}'，實際回傳：'${PONWRT_COMMIT}'；遠端可用分支：${AVAIL_BRANCHES:-查詢失敗}）！"
             exit 1
           fi
           PONWRT_SHORT="${PONWRT_COMMIT:0:12}"
@@ -977,7 +985,7 @@ jobs:
             set -euo pipefail
             for attempt in 1 2 3; do
               rm -rf ponwrt
-              if [ "$BRANCH_NAME" = "HEAD" ]; then
+              if [ -z "$BRANCH_NAME" ] || [ "$BRANCH_NAME" = "HEAD" ] || [ "${BRANCH_NAME,,}" = "default" ] || [ "${BRANCH_NAME,,}" = "auto" ]; then
                 if git clone --depth 1 "$REPO_URL" ponwrt; then break; fi
               else
                 if git clone --depth 1 --single-branch -b "$BRANCH_NAME" "$REPO_URL" ponwrt; then break; fi
