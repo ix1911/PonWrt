@@ -42,9 +42,15 @@ env:
     # airoha/an7583|nokia_xg-040g-mf,nokia_xg-040g-mf-ubi|Nokia XG-040G-MF|AN7583 · bosa, ri
 
   # ---------------------------------------------------------------------------
-  # 四、韌體規格（Std / Pro 增量雙版本）
+  # 四、編譯格式、規格與產物控制（參照 ImmortalWrt-OS.yml 模組化改造）
   # ---------------------------------------------------------------------------
+  BUILD_FORMAT: 'bin+itb'        # 映像格式篩選：
+                                 #   bin+itb = 同時收錄並發佈 PonWrt 產出的全部原生 .bin / .itb / .ubi 映像（預設，絕不漏收 factory.bin / sysupgrade.bin）
+                                 #   bin     = 僅發佈 .bin / .ubi 格式映像（若機型上游原生僅產出 .itb，將自動告警保留原格式，嚴禁強改 Airoha 光貓分區配方以免刷磚）
+                                 #   itb     = 僅發佈 .itb 格式映像
   BUILD_EDITION: 'Std+Pro'       # 韌體規格：Std+Pro（增量雙版本，預設）/ Std（僅標準版）/ Pro（僅專業版）
+  INCLUDE_INITRAMFS: 'Y'         # 是否保留並發佈 initramfs 過渡/救磚映像（Y = 保留，預設；N = 跳過編譯與歸檔，節省空間並精簡發佈頁）
+  INCLUDE_METADATA: 'Y'          # 是否於 Release 附帶 *.buildinfo 與 profiles-*.json 元數據（Y = 附帶，預設；N = 僅發佈純淨韌體與 sha256sums.txt）
 
   # ---------------------------------------------------------------------------
   # 五、編譯插件（與 ImmortalWrt-OS.yml 一致，並完整保留 PonWrt 原生光貓 PON 功能插件）
@@ -137,6 +143,20 @@ on:
     - cron: '0 16 * * *'
   workflow_dispatch:
     inputs:
+      branch:
+        description: '上游分支或標籤 (default=自動跟隨 PonWrt 倉庫預設分支；亦可填指定分支名或 Tag)'
+        required: false
+        default: 'default'
+        type: string
+      format:
+        description: '映像格式 (bin+itb 雙格式全收錄 / bin 僅 .bin+.ubi / itb 僅 .itb)'
+        required: false
+        default: 'bin+itb'
+        type: choice
+        options:
+          - bin+itb
+          - bin
+          - itb
       edition:
         description: '韌體規格 (Std+Pro 增量雙版 / Std 僅標準版 / Pro 僅專業版)'
         required: false
@@ -166,9 +186,9 @@ on:
 
 permissions: {}
 
-# 精細併發控制：手動並行測試不同規格、機型或插件開關組合時互不干擾
+# 精細併發控制：手動並行測試不同分支、格式、規格、機型或插件開關組合時互不干擾
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'schedule' && 'scheduled' || format('manual-{0}-{1}-{2}-{3}', inputs.edition || 'Std+Pro', inputs.devices || 'all', inputs.std_plugins || 'Y', inputs.pro_plugins || 'Y') }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'schedule' && 'scheduled' || format('manual-{0}-{1}-{2}-{3}-{4}-{5}', inputs.branch || 'default', inputs.format || 'bin+itb', inputs.edition || 'Std+Pro', inputs.devices || 'all', inputs.std_plugins || 'Y', inputs.pro_plugins || 'Y') }}
   cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
 defaults:
@@ -198,6 +218,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           REPO_FULL: ${{ github.repository }}
+          IN_BRANCH: ${{ inputs.branch }}
+          IN_FORMAT: ${{ inputs.format }}
           IN_EDITION: ${{ inputs.edition }}
           IN_DEVICES: ${{ inputs.devices }}
           IN_STD_PLUGINS: ${{ inputs.std_plugins }}
@@ -230,11 +252,15 @@ jobs:
           }
 
           if [ "$EVENT_NAME" = "schedule" ]; then
+            BRANCH_NAME="${PONWRT_BRANCH:-default}"
+            FMT_RAW="${BUILD_FORMAT:-bin+itb}"
             ED_RAW="${BUILD_EDITION:-Std+Pro}"
             DEV_FILTER="all"
             EN_STD_PLG=$(norm_yn "${STD_PLUGINS_ENABLED:-Y}")
             EN_PRO_PLG=$(norm_yn "${PRO_PLUGINS_ENABLED:-Y}")
           else
+            BRANCH_NAME="${IN_BRANCH:-${PONWRT_BRANCH:-default}}"
+            FMT_RAW="${IN_FORMAT:-${BUILD_FORMAT:-bin+itb}}"
             ED_RAW="${IN_EDITION:-${BUILD_EDITION:-Std+Pro}}"
             DEV_FILTER="${IN_DEVICES:-all}"
             EN_STD_PLG=$(norm_yn "${IN_STD_PLUGINS:-${STD_PLUGINS_ENABLED:-Y}}")
@@ -242,9 +268,10 @@ jobs:
           fi
 
           REPO_URL="${PONWRT_REPO:-https://github.com/pbs05/ponwrt.git}"
-          BRANCH_NAME="${PONWRT_BRANCH:-default}"
           UPSTREAM_CHK=$(norm_yn "${UPSTREAM_CHECK:-Y}")
           TRACK_PLG=$(norm_yn "${TRACK_PLUGINS:-N}")
+          EN_INITRAMFS=$(norm_yn "${INCLUDE_INITRAMFS:-Y}")
+          EN_METADATA=$(norm_yn "${INCLUDE_METADATA:-Y}")
           EN_CCACHE=$(norm_yn "${ENABLE_CCACHE:-Y}")
           CCACHE_LIMIT="${CCACHE_MAX_SIZE:-1.5G}"
           if [[ ! "$CCACHE_LIMIT" =~ ^[0-9]+(\.[0-9]+)?[MGKmgk]$ ]]; then
@@ -279,14 +306,14 @@ jobs:
           ) &
           PID_REL=$!
 
-          PLAN_JSON=$(python3 - "$LAN_IP_VAL" "$HOST_VAL" "$USER_VAL" "$PASS_VAL" "$COUNTRY_VAL" "$TZ_NAME" "$ED_RAW" "$DEV_FILTER" "$EN_STD_PLG" "$EN_PRO_PLG" "$KEEP_MAN" "$KEEP_AUT" << 'PYEOF'
+          PLAN_JSON=$(python3 - "$LAN_IP_VAL" "$HOST_VAL" "$USER_VAL" "$PASS_VAL" "$COUNTRY_VAL" "$TZ_NAME" "$FMT_RAW" "$ED_RAW" "$DEV_FILTER" "$EN_STD_PLG" "$EN_PRO_PLG" "$KEEP_MAN" "$KEEP_AUT" << 'PYEOF'
           import ipaddress
           import json
           import os
           import re
           import sys
 
-          lan_ip, host, user, pwd, country, tz_name, ed_raw, dev_filter, en_std_plg, en_pro_plg, keep_man, keep_aut = sys.argv[1:13]
+          lan_ip, host, user, pwd, country, tz_name, fmt_raw, ed_raw, dev_filter, en_std_plg, en_pro_plg, keep_man, keep_aut = sys.argv[1:14]
 
           lan_ip = lan_ip.strip()
           if lan_ip:
@@ -346,6 +373,15 @@ jobs:
               "JP": "日本 (JP)", "US": "美國 (US)", "SG": "新加坡 (SG)", "GB": "英國 (GB)", "00": "全球預設 (00)",
           }
           country_label = COUNTRY_NAMES.get(country, country) if country else "保留 PonWrt 原廠預設"
+
+          fmt_norm = fmt_raw.strip().lower().replace(" ", "")
+          if fmt_norm in ("all", "both", "bin+itb", "itb+bin", "bin,itb", "itb,bin"):
+              img_fmt = "bin+itb"
+          elif fmt_norm in ("bin", "itb"):
+              img_fmt = fmt_norm
+          else:
+              print(f"::error::不支援的映像格式 '{fmt_raw}'（可選 bin+itb / bin / itb）！", file=sys.stderr)
+              sys.exit(1)
 
           ed_norm = ed_raw.strip().lower().replace(" ", "")
           if ed_norm in ("all", "std+pro", "pro+std", "std,pro", "pro,std"):
@@ -563,7 +599,7 @@ jobs:
               "lan_ip": lan_ip, "hostname": host,
               "country": country, "country_label": country_label,
               "tz_name": tz_name, "tz_posix": tz_posix,
-              "variants": variants, "edition_label": edition_label, "variants_slug": variants_slug,
+              "img_fmt": img_fmt, "variants": variants, "edition_label": edition_label, "variants_slug": variants_slug,
               "need_pro": need_pro, "en_std_plg": en_std_plg, "en_pro_plg": en_pro_plg,
               "std_modules": std_modules, "pro_modules": pro_modules, "dev_pro_modules": dev_pro_modules,
               "enable_bbr": enable_bbr, "enable_argon": enable_argon,
@@ -580,6 +616,7 @@ jobs:
           COUNTRY_LABEL=$(printf '%s' "$PLAN_JSON" | jq -r '.country_label')
           TZ_NAME=$(printf '%s' "$PLAN_JSON" | jq -r '.tz_name')
           TZ_POSIX=$(printf '%s' "$PLAN_JSON" | jq -r '.tz_posix')
+          IMG_FMT=$(printf '%s' "$PLAN_JSON" | jq -r '.img_fmt')
           VARIANTS=$(printf '%s' "$PLAN_JSON" | jq -r '.variants')
           EDITION_LABEL=$(printf '%s' "$PLAN_JSON" | jq -r '.edition_label')
           VARIANTS_SLUG=$(printf '%s' "$PLAN_JSON" | jq -r '.variants_slug')
@@ -636,7 +673,7 @@ jobs:
           fi
           PONWRT_SHORT="${PONWRT_COMMIT:0:12}"
 
-          TRACK_SCOPE="${BRANCH_NAME}|${PROFILE_SIG}|${VARIANTS}"
+          TRACK_SCOPE="${BRANCH_NAME}|${IMG_FMT}|${PROFILE_SIG}|${VARIANTS}"
           UPSTREAM_FP="repo=${REPO_URL};branch=${BRANCH_NAME};scope=${TRACK_SCOPE};ponwrt=${PONWRT_SHORT}"
 
           if [ "$TRACK_PLG" = "Y" ]; then
@@ -800,6 +837,7 @@ jobs:
           BUILD_CONFIG_JSON=$(jq -cn \
             --arg repo_url "$REPO_URL" --arg branch_name "$BRANCH_NAME" \
             --arg ponwrt_commit "$PONWRT_COMMIT" --arg ponwrt_short "$PONWRT_SHORT" \
+            --arg img_fmt "$IMG_FMT" --arg include_initramfs "$EN_INITRAMFS" --arg include_metadata "$EN_METADATA" \
             --arg variants "$VARIANTS" --arg edition_label "$EDITION_LABEL" --arg variants_slug "$VARIANTS_SLUG" \
             --arg lan_ip "$LAN_IP_VAL" --arg hostname "$HOST_VAL" \
             --arg login_user "$USER_VAL" \
@@ -815,6 +853,7 @@ jobs:
             '{
               repo_url: $repo_url, branch_name: $branch_name,
               ponwrt_commit: $ponwrt_commit, ponwrt_short: $ponwrt_short,
+              img_fmt: $img_fmt, include_initramfs: $include_initramfs, include_metadata: $include_metadata,
               variants: $variants, edition_label: $edition_label, variants_slug: $variants_slug,
               lan_ip: $lan_ip, hostname: $hostname, login_user: $login_user,
               country_code: $country_code, country_label: $country_label, tz_name: $tz_name, tz_posix: $tz_posix,
@@ -839,7 +878,7 @@ jobs:
 
           echo "================================================================="
           echo "排程判定 : ${SHOULD_BUILD} | ${TRIGGER_LABEL} | ${CHANGE_REASON}"
-          echo "鎖定源碼 : ${REPO_URL} (${BRANCH_NAME} @ ${PONWRT_SHORT}) | 規格: ${EDITION_LABEL}"
+          echo "鎖定源碼 : ${REPO_URL} (${BRANCH_NAME} @ ${PONWRT_SHORT}) | 格式: ${IMG_FMT} | 規格: ${EDITION_LABEL} | initramfs: ${EN_INITRAMFS}"
           echo "保留策略 : 手動=${KEEP_MAN_INT}(0=不清理) · 自動=${KEEP_AUT_INT}(0=不清理) | 並行矩陣: ${BUILD_MATRIX_JSON}"
           echo "================================================================="
 
@@ -928,6 +967,7 @@ jobs:
           mapping = {
               "REPO_URL": "repo_url", "BRANCH_NAME": "branch_name",
               "PONWRT_COMMIT": "ponwrt_commit", "PONWRT_SHORT": "ponwrt_short",
+              "IMG_FMT_MODE": "img_fmt", "INCLUDE_INITRAMFS_VAL": "include_initramfs", "INCLUDE_METADATA_VAL": "include_metadata",
               "VARIANTS": "variants", "EDITION_LABEL": "edition_label", "VARIANTS_SLUG": "variants_slug",
               "LAN_IP_VAL": "lan_ip", "HOSTNAME_VAL": "hostname",
               "LOGIN_USER_VAL": "login_user",
@@ -1746,6 +1786,7 @@ jobs:
             sed -i '/CONFIG_TARGET_ALL_PROFILES/d' .config
             sed -i '/CONFIG_TARGET_MULTI_PROFILE/d' .config
             sed -i '/CONFIG_TARGET_PER_DEVICE_ROOTFS/d' .config
+            [ "${INCLUDE_INITRAMFS_VAL:-Y}" = "N" ] && sed -i '/CONFIG_TARGET_ROOTFS_INITRAMFS/d' .config
             sed -i -E '/^(# )?CONFIG_(SDK|IB|MAKE_TOOLCHAIN|ALL|ALL_KMODS|ALL_NONSHARED|GDB|TOOLCHAINOPTS|DEVEL|CCACHE)(=| is not set)/d' .config
             sed -i '/^CONFIG_TARGET_SUBTARGET=/d' .config
             sed -i '/^CONFIG_TARGET_PROFILE=/d' .config
@@ -1770,6 +1811,9 @@ jobs:
               echo "# CONFIG_SDK is not set"
               echo "# CONFIG_IB is not set"
               echo "# CONFIG_MAKE_TOOLCHAIN is not set"
+              if [ "${INCLUDE_INITRAMFS_VAL:-Y}" = "N" ]; then
+                echo "# CONFIG_TARGET_ROOTFS_INITRAMFS is not set"
+              fi
               if [ "${ENABLE_CCACHE:-Y}" = "Y" ]; then
                 echo "CONFIG_DEVEL=y"
                 echo "CONFIG_CCACHE=y"
@@ -2099,18 +2143,22 @@ jobs:
           }
 
           COLLECTED_FILES=()
+          FOUND_EXTS_ALL=()
           declare -A STD_SYSUP_SIZE PRO_SYSUP_SIZE STD_ANY_SIZE PRO_ANY_SIZE
 
-          # 使用 profiles.json 優先精準映射（回退時按 profile 長度降序精準邊界匹配），完整保留 initramfs-kernel 與原始尾綴
+          # 合併 profiles.json (images + artifacts) 與目錄全量掃描（絕不短路漏收 factory.bin / sysupgrade.bin），並依 BUILD_FORMAT 篩選與辨識二進位魔數
           collect_and_verify() {
             local edition="$1" img_ver="$2"
             local target_dir="bin/targets/${TARGET_NAME}/${SUBTARGET_NAME}"
             [ -d "$target_dir" ] || target_dir=$(find bin/targets -mindepth 2 -maxdepth 2 -type d | awk 'NR==1')
             [ -n "$target_dir" ] && [ -d "$target_dir" ] || { echo "::error::找不到韌體輸出目錄！"; exit 1; }
 
+            echo "===== [${edition}] ${target_dir} 上游實際產出原始檔案清單 ====="
+            ls -lh "$target_dir"
+
             local dev_list="${TARGET_ARR[*]}"
             local collect_json
-            collect_json=$(python3 - "$target_dir" "$GITHUB_WORKSPACE/collected_firmware" "$edition" "$img_ver" "$UPSTREAM_DATE" "$TS_SLUG" "$dev_list" << 'PYEOF'
+            collect_json=$(python3 - "$target_dir" "$GITHUB_WORKSPACE/collected_firmware" "$edition" "$img_ver" "$UPSTREAM_DATE" "$TS_SLUG" "${IMG_FMT_MODE:-bin+itb}" "${INCLUDE_INITRAMFS_VAL:-Y}" "${INCLUDE_METADATA_VAL:-Y}" "$dev_list" << 'PYEOF'
           import glob
           import json
           import os
@@ -2118,30 +2166,68 @@ jobs:
           import shutil
           import sys
 
-          target_dir, out_dir, edition, img_ver, upstream_date, ts_slug, dev_list_str = sys.argv[1:8]
+          target_dir, out_dir, edition, img_ver, upstream_date, ts_slug, img_fmt, inc_initramfs, inc_meta, dev_list_str = sys.argv[1:11]
           devs = dev_list_str.split()
+
+          FW_EXT_RE = re.compile(r'\.(bin|ubi|itb|tar|img|img\.gz)$', flags=re.I)
 
           def is_keepable_fw(fn: str) -> bool:
               low = fn.lower()
-              if not re.search(r'\.(bin|ubi|itb)$', low):
+              if not FW_EXT_RE.search(low):
                   return False
               # 僅剔除純內核中間產物（保留過渡/救磚必備的 *-initramfs-kernel.bin）
               if low.endswith("-kernel.bin") and "initramfs" not in low:
                   return False
+              if inc_initramfs == "N" and "initramfs" in low:
+                  return False
               return True
 
+          def detect_magic_tag(fp: str) -> str:
+              try:
+                  h = open(fp, "rb").read(8)
+              except Exception:
+                  return "unknown"
+              hex4 = h[:4].hex()
+              if hex4 == "d00dfeed":
+                  return "FIT/ITB (0xd00dfeed)"
+              if hex4 == "55424923":
+                  return "UBI# (0x55424923)"
+              if hex4 == "73797375":
+                  return "sysupgrade-tar"
+              if h[:2] == b"\x1f\x8b":
+                  return "gzip"
+              return f"raw/factory (0x{hex4})"
+
+          def matches_fmt(fn: str, fmt_mode: str) -> bool:
+              low = fn.lower()
+              if fmt_mode == "bin+itb":
+                  return True
+              if fmt_mode == "itb":
+                  return low.endswith(".itb")
+              if fmt_mode == "bin":
+                  return low.endswith((".bin", ".ubi", ".tar", ".img", ".img.gz"))
+              return True
+
+          # 1) 讀取 profiles.json 中的 images 與 artifacts
           prof_json_map = {}
           pjson_path = os.path.join(target_dir, "profiles.json")
           if os.path.isfile(pjson_path):
               try:
                   pdata = json.load(open(pjson_path, "r", encoding="utf-8"))
                   for pname, pinfo in (pdata.get("profiles") or {}).items():
-                      imgs = [img.get("name") for img in (pinfo.get("images") or []) if img.get("name")]
-                      if imgs:
-                          prof_json_map[pname] = imgs
+                      names = []
+                      for key in ("images", "artifacts"):
+                          for entry in (pinfo.get(key) or []):
+                              if isinstance(entry, dict) and entry.get("name"):
+                                  names.append(entry["name"])
+                              elif isinstance(entry, str) and entry:
+                                  names.append(entry)
+                      if names:
+                          prof_json_map[pname] = names
               except Exception:
                   pass
 
+          # 2) 合併全目錄掃描（不因 profiles.json 命中而跳過目錄掃描，確保未列入 profiles.json 的 factory.bin / sysupgrade.bin 亦全數歸檔）
           all_fw_files = sorted(
               fn for fn in os.listdir(target_dir)
               if os.path.isfile(os.path.join(target_dir, fn)) and is_keepable_fw(fn)
@@ -2153,30 +2239,43 @@ jobs:
               if d in prof_json_map:
                   for fn in prof_json_map[d]:
                       fp = os.path.join(target_dir, fn)
-                      if os.path.isfile(fp) and is_keepable_fw(fn):
+                      if os.path.isfile(fp) and is_keepable_fw(fn) and fn not in claimed:
                           dev_files[d].append(fn)
                           claimed.add(fn)
-              if not dev_files[d]:
-                  pat = re.compile(rf'(?:^|[-_]){re.escape(d)}-([^/]+)$', flags=re.I)
-                  for fn in all_fw_files:
-                      if fn in claimed:
-                          continue
-                      if pat.search(fn):
-                          dev_files[d].append(fn)
-                          claimed.add(fn)
+              pat = re.compile(rf'(?:^|[-_]){re.escape(d)}[-_.]([^/]+)$', flags=re.I)
+              for fn in all_fw_files:
+                  if fn in claimed:
+                      continue
+                  if pat.search(fn):
+                      dev_files[d].append(fn)
+                      claimed.add(fn)
 
           collected, used_dest = [], set()
           sysup_sizes, any_sizes = {}, {}
+          found_exts = set()
 
           for d in devs:
-              if not dev_files[d]:
-                  print(f"::error::[{edition}] 未找到 {d} 的光貓韌體映像 (.bin/.ubi/.itb)！若上方編譯日誌曾出現 'WARNING: Image file ... is too big'，代表該機型閃存分區容量超限，請在頂部 env.STD_MODULES 註釋 USB 網卡驅動或改編 Std 版。", file=sys.stderr)
+              raw_list = sorted(dev_files[d])
+              if not raw_list:
+                  print(f"::error::[{edition}] 未找到 {d} 的光貓韌體映像 (.bin/.ubi/.itb)！若上方編譯日誌曾出現 'WARNING: Image file ... is too big'，代表該機型閃存分區容量超限，請確認已註釋 USB 網卡驅動或改編 Std 版。", file=sys.stderr)
                   print("輸出目錄現有檔案:", all_fw_files, file=sys.stderr)
                   sys.exit(1)
 
-              for fn in sorted(dev_files[d]):
+              filtered = [fn for fn in raw_list if matches_fmt(fn, img_fmt)]
+              if not filtered:
+                  print(f"::warning::[{edition}] 機型 {d} 在 PonWrt 上游原生僅產出 {raw_list}，未產出 '{img_fmt}' 篩選格式；為避免刷磚絕不強改 Airoha 封裝配方，已安全保留全部原生映像。", file=sys.stderr)
+                  filtered = raw_list
+              elif img_fmt == "bin+itb":
+                  has_b = any(fn.lower().endswith((".bin", ".ubi")) for fn in filtered)
+                  has_i = any(fn.lower().endswith(".itb") for fn in filtered)
+                  if has_i and not has_b:
+                      print(f"[INFO][{edition}] 機型 {d} 在 PonWrt 上游 recipe 原生僅定義 .itb 格式（未定義 .bin 目標），已完整收錄全部原生 .itb 映像。", file=sys.stderr)
+                  elif has_b and not has_i:
+                      print(f"[INFO][{edition}] 機型 {d} 在 PonWrt 上游 recipe 原生僅定義 .bin/.ubi 格式（未定義 .itb 目標），已完整收錄全部原生 .bin/.ubi 映像。", file=sys.stderr)
+
+              for fn in filtered:
                   src = os.path.join(target_dir, fn)
-                  m_suf = re.search(rf'(?:^|[-_]){re.escape(d)}-(.+)$', fn, flags=re.I)
+                  m_suf = re.search(rf'(?:^|[-_]){re.escape(d)}[-_.](.+)$', fn, flags=re.I)
                   orig_suffix = m_suf.group(1) if m_suf else fn
                   new_name = f"{d}-{img_ver}-{upstream_date}-{edition}-{orig_suffix}"
                   if new_name in used_dest:
@@ -2189,31 +2288,40 @@ jobs:
                   shutil.copy2(src, os.path.join(out_dir, new_name))
                   collected.append(new_name)
 
+                  low = fn.lower()
+                  if low.endswith(".img.gz"):
+                      found_exts.add("img.gz")
+                  else:
+                      found_exts.add(os.path.splitext(low)[1].lstrip("."))
+
                   fsz = os.path.getsize(src)
+                  mtag = detect_magic_tag(src)
                   any_sizes[d] = max(any_sizes.get(d, 0), fsz)
-                  if "sysupgrade" in fn.lower():
+                  if "sysupgrade" in low:
                       sysup_sizes[d] = max(sysup_sizes.get(d, 0), fsz)
-                  print(f"[OK] 歸檔: {new_name} ({fsz / (1024 * 1024):.2f} MiB)", file=sys.stderr)
+                  print(f"[OK] 歸檔: {new_name} ({fsz / (1024 * 1024):.2f} MiB · {mtag})", file=sys.stderr)
 
-          for bf in sorted(glob.glob(os.path.join(target_dir, "*.buildinfo"))):
-              bf_base = os.path.basename(bf)
-              bf_dest = f"{bf_base[:-len('.buildinfo')]}-{ts_slug}-{edition}.buildinfo"
-              if bf_dest not in used_dest:
-                  used_dest.add(bf_dest)
-                  shutil.copy2(bf, os.path.join(out_dir, bf_dest))
-                  collected.append(bf_dest)
+          if inc_meta == "Y":
+              for bf in sorted(glob.glob(os.path.join(target_dir, "*.buildinfo"))):
+                  bf_base = os.path.basename(bf)
+                  bf_dest = f"{bf_base[:-len('.buildinfo')]}-{ts_slug}-{edition}.buildinfo"
+                  if bf_dest not in used_dest:
+                      used_dest.add(bf_dest)
+                      shutil.copy2(bf, os.path.join(out_dir, bf_dest))
+                      collected.append(bf_dest)
 
-          if os.path.isfile(pjson_path):
-              pj_dest = f"profiles-{ts_slug}-{edition}.json"
-              if pj_dest not in used_dest:
-                  used_dest.add(pj_dest)
-                  shutil.copy2(pjson_path, os.path.join(out_dir, pj_dest))
-                  collected.append(pj_dest)
+              if os.path.isfile(pjson_path):
+                  pj_dest = f"profiles-{ts_slug}-{edition}.json"
+                  if pj_dest not in used_dest:
+                      used_dest.add(pj_dest)
+                      shutil.copy2(pjson_path, os.path.join(out_dir, pj_dest))
+                      collected.append(pj_dest)
 
           print(json.dumps({
               "collected": collected,
               "sysup_sizes": sysup_sizes,
               "any_sizes": any_sizes,
+              "found_exts": sorted(found_exts),
           }, ensure_ascii=False))
           PYEOF
             )
@@ -2221,6 +2329,9 @@ jobs:
             while IFS= read -r fn; do
               [ -n "$fn" ] && COLLECTED_FILES+=("$fn")
             done < <(printf '%s' "$collect_json" | jq -r '.collected[]')
+            while IFS= read -r ex; do
+              [ -n "$ex" ] && FOUND_EXTS_ALL+=("$ex")
+            done < <(printf '%s' "$collect_json" | jq -r '.found_exts[]')
 
             for dev in "${TARGET_ARR[@]}"; do
               local s_sz a_sz
@@ -2365,6 +2476,8 @@ jobs:
           )
 
           FILES_JSON=$(printf '%s\n' "${COLLECTED_FILES[@]}" | jq -R . | jq -s .)
+          EXTS_JSON='[]'
+          [ "${#FOUND_EXTS_ALL[@]}" -gt 0 ] && EXTS_JSON=$(printf '%s\n' "${FOUND_EXTS_ALL[@]}" | sort -u | jq -R . | jq -s .)
           BUILT_DEVS_JSON=$(printf '%s\n' "${TARGET_ARR[@]}" | jq -R . | jq -s .)
           SKIPPED_DEVS_JSON='[]'
           [ "${#SKIPPED_ARR[@]}" -gt 0 ] && SKIPPED_DEVS_JSON=$(printf '%s\n' "${SKIPPED_ARR[@]}" | jq -R . | jq -s .)
@@ -2375,14 +2488,14 @@ jobs:
             --arg upstream_commit_time "$UPSTREAM_COMMIT_TIME" \
             --arg upstream_commit_hash "$UPSTREAM_COMMIT_HASH" \
             --arg has_custom_pass "${HAS_CUSTOM_PASS:-no}" \
-            --argjson files "$FILES_JSON" \
+            --argjson files "$FILES_JSON" --argjson actual_exts "$EXTS_JSON" \
             --argjson built_devices "$BUILT_DEVS_JSON" \
             --argjson skipped_devices "$SKIPPED_DEVS_JSON" --argjson mod_audit "$AUDIT_MERGED_JSON" \
             '{
               ts: $ts, ts_slug: $ts_slug, img_version: $img_version, upstream_date: $upstream_date,
               upstream_commit_time: $upstream_commit_time, upstream_commit_hash: $upstream_commit_hash,
               has_custom_pass: $has_custom_pass,
-              files: $files,
+              files: $files, actual_exts: $actual_exts,
               built_devices: $built_devices, skipped_devices: $skipped_devices,
               built_std_pkgs: $mod_audit.built_std_pkgs,
               built_pro_pkgs: $mod_audit.built_pro_pkgs,
@@ -2474,12 +2587,14 @@ jobs:
           staged_files, fw_files, seen_files = [], [], set()
           built_profiles, skipped_profiles = set(), set()
           built_std_union, built_pro_union, built_dev_pro_union = set(), set(), {}
+          actual_exts_union = set()
 
           for m in metas:
               built_profiles.update(m.get("built_devices", []))
               skipped_profiles.update(m.get("skipped_devices", []))
               built_std_union.update(m.get("built_std_pkgs", []))
               built_pro_union.update(m.get("built_pro_pkgs", []))
+              actual_exts_union.update(m.get("actual_exts", []))
               for d_prof, d_pkgs in (m.get("built_dev_pro_pkgs") or {}).items():
                   built_dev_pro_union.setdefault(d_prof, set()).update(d_pkgs)
               for fn in m.get("files", []):
@@ -2490,7 +2605,7 @@ jobs:
                       seen_files.add(fn)
                       shutil.copy2(src, os.path.join("release_assets", fn))
                       staged_files.append(fn)
-                      if fn.lower().endswith((".bin", ".ubi", ".itb")):
+                      if fn.lower().endswith((".bin", ".ubi", ".itb", ".tar", ".img", ".img.gz")):
                           fw_files.append(fn)
 
           skipped_profiles -= built_profiles
@@ -2516,8 +2631,18 @@ jobs:
           has_custom_pass = any(m.get("has_custom_pass") == "yes" for m in metas)
           country_label, tz_name, tz_posix = cfg["country_label"], cfg["tz_name"], cfg["tz_posix"]
 
+          img_fmt_mode = cfg.get("img_fmt", "bin+itb")
+          actual_fmt_label = " + ".join(e.upper() for e in sorted(actual_exts_union)) if actual_exts_union else img_fmt_mode.upper()
+          fmt_note = (
+              f"請求篩選 `{img_fmt_mode.upper()}` · 實際產出 **`{actual_fmt_label}`**"
+              + ("（依 PonWrt 光貓原生分區配方封裝）" if actual_exts_union else "")
+          )
+          ccache_desc = f"已啟用（上限 `{cfg.get('ccache_max_size', '1.5G')}`）" if cfg.get("enable_ccache", "Y") == "Y" else "已關閉"
+
           user_desc = "`root`" if login_user == "root" else f"`{login_user}`（完整 LuCI / SSH 權限，底層保留 `root` 並同步認證策略）"
+          user_note = "使用系統預設超級管理員帳號 `root`。" if login_user == "root" else f"已自訂管理員帳號 `{login_user}`（具 LuCI `rpcd` 與 SSH 完整管理權限），底層同步保留 `root` 並套用相同密碼規則。"
           pass_desc = "已預置自訂密碼（SHA-512 雜湊寫入，不於發佈頁明文顯示）" if has_custom_pass else "保留預設（未覆寫 / 沿用系統預設密碼策略）"
+          pass_note = "已於建置時透過安全通道寫入自訂密碼（SHA-512 雜湊，未明文公開）；首次登入後可於「系統 → 管理權限」修改。" if has_custom_pass else "未覆寫預設密碼（多數情況為免密碼或沿用 PonWrt 原廠預設），建議首次登入後立即至「系統 → 管理權限」設定密碼。"
 
           std_mods, pro_mods, dev_pro_mods = cfg.get("std_modules", []), cfg.get("pro_modules", []), cfg.get("dev_pro_modules", [])
           en_std_plg, en_pro_plg = cfg.get("en_std_plg", "Y"), cfg.get("en_pro_plg", "Y")
@@ -2593,16 +2718,23 @@ jobs:
               f"> 本版韌體於 **{cfg['build_start_time']}** 啟動雲端建置（{rmeta['trigger_label']} · {rmeta['change_reason']}），同步 PonWrt 官方主線截至 **{commit_time}**（Commit `{commit_hash}`），完整保留底層光貓驅動與 PON 管理功能。",
               "", "### 系統概覽與固件預設", "", "| 項目 | 預設規格 |", "| :--- | :--- |",
               f"| **系統版本** | PonWrt `{detected_ver}`（`{cfg['branch_name']}` @ `{commit_hash}`） |",
+              f"| **韌體格式** | {fmt_note} |",
               f"| **建置規格** | `{edition_label}` |",
               f"| **預設 LAN 位址** | `{lan_ip or '保留 PonWrt 原廠預設'}`（主機名：`{hostname_val or '保留 PonWrt 原廠預設'}`） |",
               f"| **預設登入帳號** | {user_desc} |",
               f"| **預設登入密碼** | {pass_desc} |",
               f"| **國家/地區** | {country_label} |",
               f"| **系統時區** | `{tz_name}`（POSIX: `{tz_posix}`） |",
-              f"| **桌面主題** | {theme_desc} |",
+              f"| **桌面主題** | {theme_desc}（預設繁簡中文介面） |",
+              f"| **編譯加速** | `ccache` {ccache_desc} |",
               f"| **發佈保留策略** | {retain_desc} |",
               f"| **觸發來源** | {rmeta['trigger_label']} · {rmeta['change_reason']} |",
               f"| **建置時間** | {cfg['build_start_time']} 開編 · {finish_time} 發佈（Build `#{run_num}`） |",
+              "", "### 網路與預設登入說明", "",
+              f"- **網頁後台 (LuCI)**：`http://{lan_ip or '192.168.1.1'}`（主機名 `{hostname_val or 'PonWrt'}`）",
+              f"- **SSH 終端連線**：`ssh {login_user}@{lan_ip or '192.168.1.1'}`",
+              f"- **帳號說明**：{user_note}",
+              f"- **密碼說明**：{pass_note}",
               "", "### 版本陣容", "", ver_intro, "",
               "| 代號 | 版本定位 | 檔名標識 | 預載模組摘要 |", "| :--- | :--- | :--- | :--- |", *ver_rows,
               "", "### 模組整合明細（Std / Pro）", "", "#### ✅ Std 標準版 — 已整合編譯模組（含 PonWrt 原生光貓 PON 插件）", "",
@@ -2631,7 +2763,7 @@ jobs:
 
           open("release_notes.md", "w", encoding="utf-8").write("\n".join(notes_parts))
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
-              f.write(f"release_tag={release_tag}\ndetected_ver={detected_ver}\nedition_label={edition_label}\n")
+              f.write(f"release_tag={release_tag}\ndetected_ver={detected_ver}\nedition_label={edition_label}\nactual_fmt_label={actual_fmt_label}\n")
           print(f"[OK] 已校驗並整理 {len(fw_files)} 個光貓韌體檔，發佈標籤: {release_tag} ({edition_label})")
           PYEOF
 
@@ -2640,7 +2772,7 @@ jobs:
         with:
           tag_name: ${{ steps.prep_release.outputs.release_tag }}
           target_commitish: ${{ github.sha }}
-          name: "PonWrt ${{ steps.prep_release.outputs.detected_ver }} 光貓韌體 (${{ steps.prep_release.outputs.edition_label }}) · ${{ steps.prep_release.outputs.release_tag }}"
+          name: "PonWrt ${{ steps.prep_release.outputs.detected_ver }} 光貓韌體 (${{ steps.prep_release.outputs.actual_fmt_label }} · ${{ steps.prep_release.outputs.edition_label }}) · ${{ steps.prep_release.outputs.release_tag }}"
           body_path: release_notes.md
           files: |
             release_assets/*
